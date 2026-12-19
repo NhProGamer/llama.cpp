@@ -1,3 +1,4 @@
+#include <type_traits>
 #include "quantize.cuh"
 #include "fwht.cuh"
 #include "mmvq-ptq1_0.cuh"
@@ -332,11 +333,166 @@ static void fwht_quantize_launch_nt(
 #undef FWHT_Q_LAUNCH
 }
 
+
+// Low-latency variant of fwht_quantize_q8_1 for the 4096-wide transform into the PT layout (PTQ1_0 mat-vecs on Ampere,
+// decode and MTP verify widths). The generic kernel keeps element i*NT + tid in reg[i] with NT = 1024, so the five
+// cross-warp stages cost ten block barriers and every quantized byte is a separate store. Here thread t holds the 16
+// consecutive elements 16t..16t+15: bits 0-3 of the index are register stages, bits 4-8 lane shuffles, and bits 9-11
+// (the 8 warps) one shared-memory transpose, so the transform needs 3 barriers; a 32-block is two lanes, and the 16
+// bytes of a thread are one PT chunk, written with one 16-byte store. Same transform and quantizer, but the stage
+// order differs, so the rounding of the rotated values can differ in the last bit from the generic kernel.
+// GGML_CUDA_FWHT_FAST4096=0 turns it off.
+static constexpr int FWHT_F_NT = 256;
+
+template <bool has_signs>
+__launch_bounds__(FWHT_F_NT, 1)
+static __global__ void fwht4096_quantize_pt(
+        const float * __restrict__ x_ptr, const float * __restrict__ signs, char * __restrict__ vy,
+        const int64_t ne00, const int64_t ne0, const float scale) {
+    constexpr int N = 4096;
+    __shared__ float4 s4[N / 4];
+    float * s = (float *) s4;
+
+    ggml_cuda_pdl_lc();
+
+    const int64_t blk  = blockIdx.x;
+    const int64_t row  = blockIdx.y;
+    const int     t    = threadIdx.x;
+    const int     lane = t & 31;
+    const int64_t base = blk * N;
+
+    float r[16];
+    ggml_cuda_pdl_sync();
+    if (base < ne00) {
+        const float4 * src = (const float4 *) (x_ptr + row * ne00 + base) + t * 4;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float4 v = src[q];
+            r[4*q + 0] = v.x * scale; r[4*q + 1] = v.y * scale; r[4*q + 2] = v.z * scale; r[4*q + 3] = v.w * scale;
+        }
+        if (has_signs) {
+            const float4 * sg = (const float4 *) (signs + base) + t * 4;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 v = sg[q];
+                r[4*q + 0] *= v.x; r[4*q + 1] *= v.y; r[4*q + 2] *= v.z; r[4*q + 3] *= v.w;
+            }
+        }
+        // bits 0-3: within the thread
+#pragma unroll
+        for (int h = 1; h < 16; h *= 2) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if ((j & h) == 0) {
+                    const float a = r[j], b = r[j + h];
+                    r[j] = a + b; r[j + h] = a - b;
+                }
+            }
+        }
+        // bits 4-8: across the lanes of the warp
+#pragma unroll
+        for (int h = 1; h < 32; h *= 2) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float o = __shfl_xor_sync(0xFFFFFFFF, r[j], h);
+                r[j] = (lane & h) == 0 ? r[j] + o : o - r[j];
+            }
+        }
+        // bits 9-11: across the 8 warps, through shared memory
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            s4[t * 4 + q] = make_float4(r[4*q + 0], r[4*q + 1], r[4*q + 2], r[4*q + 3]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int col = t + c * FWHT_F_NT;   // bits 0-8
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                v[k] = s[col + 512 * k];
+            }
+#pragma unroll
+            for (int h = 1; h < 8; h *= 2) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if ((k & h) == 0) {
+                        const float a = v[k], b = v[k + h];
+                        v[k] = a + b; v[k + h] = a - b;
+                    }
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                s[col + 512 * k] = v[k];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float4 v = s4[t * 4 + q];
+            r[4*q + 0] = v.x; r[4*q + 1] = v.y; r[4*q + 2] = v.z; r[4*q + 3] = v.w;
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            r[j] = 0.0f;
+        }
+    }
+
+    // per-32 quantization: the block is this thread and its lane neighbour (t ^ 1)
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        amax = fmaxf(amax, fabsf(r[j]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, 1));
+    const float d = amax / 127.0f;
+    int isum = 0;
+    uint32_t w[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        uint32_t packed = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(r[4*q + b] / d);
+            isum += qv;
+            packed |= ((uint32_t) (uint8_t) qv) << (8 * b);
+        }
+        w[q] = packed;
+    }
+    isum += __shfl_xor_sync(0xFFFFFFFF, isum, 1);
+
+    char * ycol = vy + row * (ne0 * 9 / 8);
+    const int64_t nblk = ne0 / QK_PTQ1_0;
+    const int64_t i0   = base + 16 * t;          // first element of this thread within the row
+    const int64_t kb   = i0 / QK_PTQ1_0;
+    const int     e    = (int) (i0 % QK_PTQ1_0); // multiple of 16
+    *(uint4 *) (ycol + ((e / 16) * nblk + kb) * 16) = make_uint4(w[0], w[1], w[2], w[3]);
+    if ((t & 1) == 0) {
+        half2 * ds = (half2 *) (ycol + 8 * nblk * 16) + kb * 4 + e / QK8_1;
+        *ds = make_half2(__float2half(d), __short_as_half((short) isum));
+    }
+}
+
 template <int N, typename T>
 static void fwht_quantize_launch_layout(
         const T * x, const float * signs, void * vy, const ggml_cuda_q8_1_layout layout,
         const int64_t ne00, const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
         const float scale, cudaStream_t stream) {
+    if constexpr (N == 4096 && std::is_same_v<T, float>) {
+        static const bool fast = getenv("GGML_CUDA_FWHT_FAST4096") == nullptr || atoi(getenv("GGML_CUDA_FWHT_FAST4096")) != 0;
+        if (fast && layout == GGML_CUDA_Q8_1_PT && ne2 * ne3 == 1 && ne00 % 4 == 0 && ne1 <= 65535) {
+            const dim3 num_blocks((unsigned) (ne0 / N), (unsigned) ne1, 1);
+            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(num_blocks, dim3(FWHT_F_NT, 1, 1), 0, stream);
+            if (signs) {
+                ggml_cuda_kernel_launch(fwht4096_quantize_pt<true>,  lp, x, signs, (char *) vy, ne00, ne0, scale);
+            } else {
+                ggml_cuda_kernel_launch(fwht4096_quantize_pt<false>, lp, x, signs, (char *) vy, ne00, ne0, scale);
+            }
+            return;
+        }
+    }
     // wider blocks for few rows (decode / verify), same choice as fwht_cuda_block
     const int nt = ggml_cuda_fwht_block_threads(N, ne1*ne2*ne3);
     if constexpr (N >= 1024) {
