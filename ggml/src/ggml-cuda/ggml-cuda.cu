@@ -7085,6 +7085,7 @@ struct ggml_cuda_op_timing {
     struct rec {
         cudaEvent_t  ev;
         const char * desc;   // nullptr: the end of a graph
+        char         name[48];
         ggml_type    type0;
         int64_t      ne00;
         int64_t      ne01;
@@ -7107,14 +7108,22 @@ struct ggml_cuda_op_timing {
     }
 
     void record(const ggml_tensor * t, cudaStream_t stream) {
-        rec r = { next_event(), ggml_op_desc(t), t->src[0] ? t->src[0]->type : GGML_TYPE_COUNT,
+        rec r = { next_event(), ggml_op_desc(t), {0}, t->src[0] ? t->src[0]->type : GGML_TYPE_COUNT,
                   t->src[0] ? t->src[0]->ne[0] : 0, t->src[0] ? t->src[0]->ne[1] : 0, t->ne[1], t->op == GGML_OP_MUL_MAT && t->src[0] };
+        if (getenv("GGML_CUDA_OP_TIMING_NAMES")) {
+            snprintf(r.name, sizeof(r.name), "%s[%lldx%lldx%lld]", t->name, (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+            bool after_dash = false;
+            for (char * c = r.name; *c; ++c) {
+                const bool digit = *c >= '0' && *c <= '9';
+                if (digit && after_dash) { *c = '#'; } else { after_dash = *c == '-'; }
+            }
+        }
         CUDA_CHECK(cudaEventRecord(r.ev, stream));
         recs.push_back(r);
     }
 
     void end_graph(cudaStream_t stream) {
-        rec r = { next_event(), nullptr, GGML_TYPE_COUNT, 0, 0, 0, false };
+        rec r = { next_event(), nullptr, {0}, GGML_TYPE_COUNT, 0, 0, 0, false };
         CUDA_CHECK(cudaEventRecord(r.ev, stream));
         recs.push_back(r);
         if (++n_graphs < 100) {
@@ -7131,13 +7140,13 @@ struct ggml_cuda_op_timing {
             }
             float ms = 0.0f;
             CUDA_CHECK(cudaEventElapsedTime(&ms, a.ev, recs[k + 1].ev));
-            char key[160];
+            char key[256];
             if (a.mul_mat) {
                 snprintf(key, sizeof(key), "MUL_MAT %s %lldx%lld cols=%lld", ggml_type_name(a.type0),
                     (long long) a.ne00, (long long) a.ne01, (long long) a.ne1);
             } else {
-                snprintf(key, sizeof(key), "%s%s%s cols=%lld", a.desc, a.type0 != GGML_TYPE_COUNT ? " " : "",
-                    a.type0 != GGML_TYPE_COUNT ? ggml_type_name(a.type0) : "", (long long) a.ne1);
+                snprintf(key, sizeof(key), "%s%s%s cols=%lld %s", a.desc, a.type0 != GGML_TYPE_COUNT ? " " : "",
+                    a.type0 != GGML_TYPE_COUNT ? ggml_type_name(a.type0) : "", (long long) a.ne1, a.name);
             }
             auto & s = totals[key];
             s.ms += ms;
@@ -7147,7 +7156,7 @@ struct ggml_cuda_op_timing {
         std::vector<std::pair<std::string, acc>> v(totals.begin(), totals.end());
         std::sort(v.begin(), v.end(), [](auto & x, auto & y) { return x.second.ms > y.second.ms; });
         GGML_LOG_WARN("op timing over %lld graphs: %.3f ms per graph\n", (long long) n_graphs, ms_graphs / n_graphs);
-        for (size_t k = 0; k < v.size() && k < 30; ++k) {
+        for (size_t k = 0; k < v.size() && k < (getenv("GGML_CUDA_OP_TIMING_NAMES") ? 400u : 30u); ++k) {
             GGML_LOG_WARN("  %8.3f ms/graph %6.1f%%  x%-7.1f %s\n", v[k].second.ms / n_graphs,
                 100.0 * v[k].second.ms / ms_graphs, (double) v[k].second.n / n_graphs, v[k].first.c_str());
         }
