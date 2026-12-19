@@ -306,6 +306,14 @@ static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const in
     if (has_gate && ncols_dst == 2 && cc == GGML_CUDA_CC_DP4A) {
         return 2;
     }
+    // Fused gate/up at 3-4 columns with four rows per item needs more than the 168 registers the
+    // (128 threads, 3 CTAs/SM) launch bound allows: ptxas spills 640 B/thread at 4 columns (72 B at 3),
+    // which made the 4-column call 4.6x slower than the 3-column one on an RTX 3060 (batch 4 and the
+    // 4-token MTP verify). Two rows per item fit without spilling.
+    if (has_gate && (ncols_dst == 3 || ncols_dst == 4) && GGML_CUDA_CC_IS_NVIDIA(cc)) {
+        return 2;
+    }
+
     return ptq1_0_pt_rows_per_item(ncols_dst);
 }
 
@@ -617,8 +625,24 @@ static bool mul_mat_vec_ptq1_0_pt_switch(
                         vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
             }
             break;
-        case 3: mul_mat_vec_ptq1_0_pt_launch<3>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
-        case 4: mul_mat_vec_ptq1_0_pt_launch<4>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case 3:
+            if (rows_per_item == 2) {
+                mul_mat_vec_ptq1_0_pt_launch<3, 2>(
+                        vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            } else {
+                mul_mat_vec_ptq1_0_pt_launch<3>(
+                        vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            }
+            break;
+        case 4:
+            if (rows_per_item == 2) {
+                mul_mat_vec_ptq1_0_pt_launch<4, 2>(
+                        vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            } else {
+                mul_mat_vec_ptq1_0_pt_launch<4>(
+                        vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            }
+            break;
         case 5: mul_mat_vec_ptq1_0_pt_launch<5>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
         case 6: mul_mat_vec_ptq1_0_pt_launch<6>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
         case 7: mul_mat_vec_ptq1_0_pt_launch<7>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
