@@ -1,6 +1,6 @@
 name: Publish rtx3060-fixes server image
 
-# CUDA llama-server image of this branch, for RTX 30xx / 40xx GPUs (sm_86, sm_89).
+# CUDA llama-server image of this branch, built for the RTX 3060 only (sm_86).
 # Published as ghcr.io/<owner>/llama.cpp:rtx3060-server-cuda (+ a tag per commit).
 
 on:
@@ -54,7 +54,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
-            CUDA_DOCKER_ARCH=86;89
+            CUDA_DOCKER_ARCH=86
             APP_REVISION=${{ github.sha }}
             APP_VERSION=rtx3060-fixes
             BUILD_DATE=${{ steps.meta.outputs.date }}
