@@ -1,0 +1,64 @@
+name: Publish rtx3060-fixes server image
+
+# CUDA llama-server image of this branch, for RTX 30xx / 40xx GPUs (sm_86, sm_89).
+# Published as ghcr.io/<owner>/llama.cpp:rtx3060-server-cuda (+ a tag per commit).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [rtx3060-fixes]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server-cuda:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        # The CUDA devel image and the build need more than the ~14 GB a runner has free.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - name: Image name and tags
+        id: meta
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/llama.cpp"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "tags=$image:rtx3060-server-cuda,$image:rtx3060-server-cuda-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: .devops/cuda.Dockerfile
+          target: server
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            CUDA_DOCKER_ARCH=86;89
+            APP_REVISION=${{ github.sha }}
+            APP_VERSION=rtx3060-fixes
+            BUILD_DATE=${{ steps.meta.outputs.date }}
+            IMAGE_URL=https://github.com/${{ github.repository }}
+            IMAGE_SOURCE=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
