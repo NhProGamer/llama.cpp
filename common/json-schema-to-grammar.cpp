@@ -880,6 +880,34 @@ public:
     }
 
     std::string _visit_all_of(const common_chat_schema_all_of & schema, const std::string & name, const std::string & rule_name) {
+        // allOf of scalars (e.g. [integer, number]) stays a scalar, the object merge below gives "{}"
+        {
+            const common_chat_schema * integer_child = nullptr;
+            const common_chat_schema * scalar_child = nullptr;
+            bool all_scalar = !schema.children.empty();
+            for (const auto & child : schema.children) {
+                switch (child->kind()) {
+                    case common_chat_schema::KIND_INTEGER:
+                        if (!integer_child || as<common_chat_schema_integer>(*child).minimum != INT64_MIN ||
+                                as<common_chat_schema_integer>(*child).maximum != INT64_MAX) {
+                            integer_child = child.get();
+                        }
+                        break;
+                    case common_chat_schema::KIND_NUMBER:
+                    case common_chat_schema::KIND_STRING:
+                    case common_chat_schema::KIND_BOOLEAN:
+                        if (!scalar_child) {
+                            scalar_child = child.get();
+                        }
+                        break;
+                    default:
+                        all_scalar = false;
+                }
+            }
+            if (all_scalar) {
+                return visit(integer_child ? *integer_child : *scalar_child, name);
+            }
+        }
         std::unordered_set<std::string> required;
         std::vector<std::pair<std::string, const common_chat_schema *>> properties;
         std::map<std::string, size_t> enum_values;
