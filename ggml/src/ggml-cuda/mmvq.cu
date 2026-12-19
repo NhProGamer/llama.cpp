@@ -340,7 +340,17 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
         if (cc >= GGML_CUDA_CC_HOPPER && cc < GGML_CUDA_CC_BLACKWELL) {
             return ne11 <= MMVQ_MAX_BATCH_SIZE;
         }
-        return ne11 <= 4;
+        // GGML_CUDA_PTQ1_MMVQ_MAX: column count up to which the PT mat-vec is used.
+        // RTX 3060 (sm_86), Bonsai 9B / 27B: the mat-vec beats MMQ up to 6 columns
+        // (9B n=6: 337 vs 265 t/s, 27B n=6: 99 vs 96 t/s); 27B loses at n=8 (97 vs 119).
+        static const int64_t ptq1_mmvq_max_env = [] {
+            const char * e = getenv("GGML_CUDA_PTQ1_MMVQ_MAX");
+            return e ? (int64_t) atoll(e) : (int64_t) -1;
+        }();
+        if (ptq1_mmvq_max_env >= 0) {
+            return ne11 <= ptq1_mmvq_max_env;
+        }
+        return ne11 <= (cc == 860 ? 6 : 4);
     }
 #endif
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
