@@ -290,6 +290,21 @@ static void test_any_of(testing & t) {
         as<common_chat_schema_null>(t, u.children[0].get(), "children[0]");
     });
 
+    t.test("anyOf of required lists keeps the sibling properties", [](testing & t) {
+        // Home Assistant's HassStartTimer: one of hours, minutes or seconds must be given
+        auto doc = parse(R"({"type": "object", "properties": {"hours": {"type": "integer"}, "minutes": {"type": "integer"}},
+                             "additionalProperties": false, "anyOf": [{"required": ["hours"]}, {"required": ["minutes"]}]})");
+        const auto & u = root<common_chat_schema_any_of>(t, doc);
+        t.assert_equal("size", (size_t) 2, u.children.size());
+        const auto & hours = as<common_chat_schema_object>(t, u.children[0].get(), "children[0]");
+        t.assert_equal("hours: properties", (size_t) 2, hours.properties.size());
+        t.assert_true("hours: hours required", hours.properties[0].required);
+        t.assert_true("hours: minutes optional", !hours.properties[1].required);
+        const auto & minutes = as<common_chat_schema_object>(t, u.children[1].get(), "children[1]");
+        t.assert_true("minutes: hours optional", !minutes.properties[0].required);
+        t.assert_true("minutes: minutes required", minutes.properties[1].required);
+    });
+
     t.test("type array expands with sibling keywords", [](testing & t) {
         auto doc = parse(R"({"type": ["string", "null", "integer"], "minLength": 2, "minimum": 5})");
         const auto & u = root<common_chat_schema_any_of>(t, doc);

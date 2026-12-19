@@ -238,6 +238,66 @@ class common_chat_schema_builder {
 
     int depth_ = 0;
 
+    // Keywords next to oneOf/anyOf apply to every alternative. Home Assistant's timer tool is
+    // {"type": "object", "properties": {...}, "anyOf": [{"required": ["hours"]}, {"required": ["minutes"]}, ...]}:
+    // read alone, the alternatives lose the properties and only allow "{}". Returns the alternatives with the
+    // sibling keywords merged in, or null when there is nothing to merge. Only alternatives that add
+    // "required" or "properties" are merged: one with its own type or union still replaces the node.
+    static common_json merge_alternatives(const common_json & schema, const std::string & key) {
+        const common_json & alts = schema.at(key);
+        common_json base = schema;
+        base.erase(key);
+        if (base.contains("oneOf") || base.contains("anyOf") || base.contains("allOf")) {
+            return nullptr;
+        }
+        bool constrains = false;
+        for (const auto & [name, value] : base.items()) {
+            if (name != "description" && name != "title" && name != "$schema" && name != "default" &&
+                    name != "examples" && name != "$comment") {
+                constrains = true;
+            }
+        }
+        if (!constrains || !alts.is_array() || alts.empty()) {
+            return nullptr;
+        }
+        common_json out = common_json::array();
+        for (size_t i = 0; i < alts.size(); i++) {
+            const common_json & alt = alts.at(i);
+            if (!alt.is_object() || alt.empty()) {
+                return nullptr;
+            }
+            for (const auto & [name, value] : alt.items()) {
+                if (name != "required" && name != "properties") {
+                    return nullptr;
+                }
+            }
+            common_json merged = base;
+            for (const auto & [name, value] : alt.items()) {
+                if (name == "required" && merged.contains("required") && merged.at("required").is_array() &&
+                        value.is_array()) {
+                    for (size_t j = 0; j < value.size(); j++) {
+                        bool seen = false;
+                        for (size_t k = 0; k < merged.at("required").size(); k++) {
+                            seen = seen || merged.at("required").at(k) == value.at(j);
+                        }
+                        if (!seen) {
+                            merged["required"].push_back(value.at(j));
+                        }
+                    }
+                } else if (name == "properties" && merged.contains("properties") &&
+                        merged.at("properties").is_object() && value.is_object()) {
+                    for (const auto & [prop, prop_schema] : value.items()) {
+                        merged["properties"][prop] = prop_schema;
+                    }
+                } else {
+                    merged[name] = value;
+                }
+            }
+            out.push_back(merged);
+        }
+        return out;
+    }
+
     common_chat_schema_ptr build_node(const common_json & schema, const std::string & path) {
         depth_guard guard(depth_);
         return build_node_impl(schema, path);
@@ -261,6 +321,9 @@ class common_chat_schema_builder {
         }
         if (schema.contains("oneOf") || schema.contains("anyOf")) {
             const std::string key = schema.contains("oneOf") ? "oneOf" : "anyOf";
+            if (const auto merged = merge_alternatives(schema, key); !merged.is_null()) {
+                return build_alternatives<common_chat_schema_any_of>(merged, path + "/" + key);
+            }
             return build_alternatives<common_chat_schema_any_of>(schema.at(key), path + "/" + key);
         }
 
